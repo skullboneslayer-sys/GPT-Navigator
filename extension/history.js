@@ -45,7 +45,7 @@
     const roots = keys.filter(key => mapping[key]?.parent === null);
     if (roots.length !== 1) return null;
     const stack = [{key:roots[0], parent:null, previous:null}];
-    const visited = new Set(), byId = new Map();
+    const visited = new Set(), byId = new Map(), leaves = new Map();
     while (stack.length) {
       const {key, parent, previous} = stack.pop();
       if (!Object.hasOwn(mapping, key) || visited.has(key) || /^paginated-root(?:[:_-]|$)/iu.test(key)) return null;
@@ -63,21 +63,33 @@
       // Tools and system messages can sit between two visible messages. A
       // hidden leaf, or an explicitly selected internal node, can end a path.
       if (entry && (!node.children.length || key === body.current_node)) entry.canEnd = true;
+      if (!node.children.length && entry && typeof node.message?.id === 'string') leaves.set(node.message.id, entry);
       for (const child of node.children) {
         if (typeof child !== 'string') return null;
         stack.push({key:child, parent:key, previous:entry});
       }
     }
-    return visited.size === keys.length ? byId : null;
+    return visited.size === keys.length ? {byId, leaves} : null;
+  }
+
+  function branchAtTail(tree, id) {
+    const leaf = tree?.leaves.get(id);
+    if (leaf) return ancestry(leaf);
+    const row = tree?.byId.get(id);
+    return row && !row.children.length ? ancestry(row) : null;
   }
 
   function branchFromMiddle(tree, messageId) {
-    let tip = tree?.get(messageId);
+    let tip = tree?.byId.get(messageId);
     if (!tip || !tip.children.length) return null;
     while (tip.children.length) {
       if (tip.canEnd || tip.children.length !== 1) return null;
       tip = tip.children[0];
     }
+    return ancestry(tip);
+  }
+
+  function ancestry(tip) {
     const records = [];
     for (let node = tip; node; node = node.parent) records.push(node.record);
     return records.reverse();
@@ -112,7 +124,7 @@
     return error;
   }
 
-  async function read(conversationId, { signal, middle = false } = {}) {
+  async function read(conversationId, { signal, middle = false, expectedTail = null } = {}) {
     if (typeof conversationId !== 'string' || !/^[a-z\d_-]+$/iu.test(conversationId)) throw new Error('Invalid conversation ID');
     const origin = location.origin;
     const settings = { mode:'same-origin', credentials:'same-origin', redirect:'error', cache:'no-store', signal };
@@ -142,18 +154,18 @@
     if (!page) page = await get(treeURL);
     if (page.mapping && typeof page.mapping === 'object') {
       const branch = selectedBranch(page);
-      if (middle) branch.tree = visibleTree(page, conversationId);
+      if (middle || (expectedTail && branch.records.at(-1)?.id !== expectedTail)) branch.tree = visibleTree(page, conversationId);
       return branch;
     }
     validatePage(page, true);
-    if (middle && paginatedEndpointAvailable) {
+    const recent = page.messages.map(visibleRecord).filter(Boolean);
+    if ((middle || (expectedTail && recent.at(-1)?.id !== expectedTail)) && paginatedEndpointAvailable) {
       const body = await get(treeURL, true);
       const tree = body && visibleTree(body, conversationId);
       if (tree) {
         const branch = selectedBranch(body);
         // Two reads can straddle a branch switch. Compare visible message IDs
         // and roles, since node keys need not be the IDs used by flat pages.
-        const recent = page.messages.map(visibleRecord).filter(Boolean);
         const offset = branch.records.length - recent.length;
         if (offset < 0 || (!page.page_info.has_previous_page && offset !== 0) ||
             recent.some((row, i) => row.id !== branch.records[offset+i].id || row.role !== branch.records[offset+i].role)) {
@@ -203,5 +215,5 @@
     return { records:chunks.reverse().flat(), pages:chunks.length };
   }
 
-  globalThis.GPTNavHistory = { read, branchFromMiddle };
+  globalThis.GPTNavHistory = { read, branchFromMiddle, branchAtTail };
 })();

@@ -137,6 +137,9 @@
   let historyRequest = null, historyAttempted = false, historyRetried = false;
   let historyById = null;
   let pendingHistory = null;
+  let indexedViewportTail = null;
+  let sharedWithOtherSelection = null;
+  let pendingDocumentJump = takeDocumentJump();
   let jumpPin = null;
   let knownTail = null, pendingTail = null, nativeBranch = null;
   let completedHeadId = null, railExpanded = false, railTimer = null, railSignature = '', suppressRailFocus = false, touchReveal = false, ignoreTouchClick = false;
@@ -330,6 +333,7 @@
   function reset(message = 'initial') {
     resetHistoryRead();
     session++;
+    releaseReadingView(operation);
     if (operation) operation.cancelled = true;
     index = []; visible = []; activeId = null; complete = false; signature = '';
     completedHeadId = null; railSignature = null; collapseRail();
@@ -355,6 +359,8 @@
     const currentRoot = C.conversationRoot();
     if (currentRoute !== route || currentRoot !== root) {
       if (currentRoute !== route) {
+        search.value = '';
+        pendingDocumentJump = null;
         outgoingRoutes.delete(currentRoute);
         for (const outgoing of outgoingRoutes.values()) outgoing.firstPrompt = null;
         if (visible.length) {
@@ -370,7 +376,6 @@
       route = currentRoute;
       root = currentRoot;
       reset('newChat');
-      search.value = '';
       scheduleScan(0);
     }
   }
@@ -378,6 +383,7 @@
     resetHistoryRead();
     index = index.filter((entry) => !removed.has(entry.id));
     session++;
+    releaseReadingView(operation);
     if (operation) operation.cancelled = true;
     identityAliases.clear();
     activeId = null; jumpPin = null;
@@ -678,6 +684,8 @@
     }
   }
   function resetHistoryRead() {
+    sharedWithOtherSelection = null;
+    indexedViewportTail = null;
     historyRequest?.abort();
     historyRequest = null;
     historyAttempted = false;
@@ -736,24 +744,51 @@
     }
     return last.id;
   }
+  function viewportTail() {
+    if (!root?.matches('[data-thread-find-target="conversation"]')) return null;
+    let id = null;
+    const receive = event => {
+      if (event.target === root && typeof event.detail === 'string') id = event.detail;
+    };
+    root.addEventListener('gptnav:transcript-tail', receive);
+    try { root.dispatchEvent(new Event('gptnav:read-transcript-tail', {bubbles:true})); }
+    finally { root.removeEventListener('gptnav:transcript-tail', receive); }
+    return id;
+  }
   function acceptHistory(candidate, mounted, openingTail = null) {
+    const serverSelection = candidate;
     if (outgoingRoutes.size || mounted.some(message => !message.messageId)) {
       // Validate against the whole rendered transcript. Applying the route
       // quarantine here could hide a conflicting row and make a prefix pass.
-      const lookup = candidate.tree ? {get:id => candidate.tree.get(id)?.record} : candidate.byId;
+      const lookup = candidate.tree ? {get:id => candidate.tree.byId.get(id)?.record} : candidate.byId;
       mounted = displayedReplies(C.readMessages(root, fallbackIds, () => ++sequence, lookup));
     }
     if (!mounted.length) return false;
-    const terminalId = historyTail(mounted) || openingTail;
-    if (terminalId) {
-      if (terminalId !== candidate.keys.at(-1)) return false;
+    const currentTail = historyTail(mounted);
+    const terminal = currentTail ? mounted.at(-1) : openingTail;
+    let tabTail = null;
+    if (terminal) {
+      if (terminal.id !== candidate.keys.at(-1)) {
+        const branch = GPTNavHistory.branchAtTail(candidate.tree, terminal.messageId);
+        if (!branch) return false;
+        candidate = historyCandidate(branch);
+        if (candidate.keys.at(-1) !== terminal.id) return false;
+      }
     } else {
-      // With the tail off screen, accept only a unique continuation of the
-      // messages mounted *now*. A shared prefix before a fork is ambiguous.
-      if (!candidate.tree || outgoingRoutes.size) return false;
-      const branch = GPTNavHistory.branchFromMiddle(candidate.tree, mounted.at(-1).messageId);
-      if (!branch) return false;
-      candidate = historyCandidate(branch);
+      if (outgoingRoutes.size) return false;
+      let branch = GPTNavHistory.branchFromMiddle(candidate.tree, mounted.at(-1).messageId);
+      if (!branch) {
+        // The screen may show only messages shared by both versions. Use the
+        // tab's committed viewport, never the server's selection alone.
+        tabTail = viewportTail();
+        if (!tabTail) return false;
+        if (candidate.tree) {
+          branch = GPTNavHistory.branchAtTail(candidate.tree, tabTail) ||
+            GPTNavHistory.branchFromMiddle(candidate.tree, tabTail);
+          if (!branch) return false;
+        } else if (candidate.records.at(-1).id !== tabTail) return false;
+      }
+      if (branch) candidate = historyCandidate(branch);
     }
     const { records, keys, positions, byId } = candidate;
     let previous = -1;
@@ -766,6 +801,9 @@
     for (const message of mounted) cached.set(message.id, message);
     visible = mounted;
     historyById = byId;
+    // A URL containing only a shared message ID cannot distinguish two reply
+    // versions when the server would reopen a different continuation.
+    sharedWithOtherSelection = keys.at(-1) === serverSelection.keys.at(-1) ? null : serverSelection.positions;
     outgoingRoutes.clear();
     for (const message of mounted) observeSearchText(message, byId.get(message.messageId));
     index = records.map((record, i) => {
@@ -779,11 +817,15 @@
         placeholder:!record.text, stable:true, order:null };
     });
     pendingHistory = null;
+    // Keep watching even when mounted rows were enough to select the branch
+    // initially. They may later scroll out of the shared reading window.
+    indexedViewportTail = tabTail || viewportTail() || records.at(-1).id;
     complete = true;
     completedHeadId = keys[0];
     if (!operation) setStatus('historyDone', {count:index.length});
     updateActive();
     render();
+    if (pendingDocumentJump) queueMicrotask(resumeDocumentJump);
     return true;
   }
   async function readHistoryOnOpen(mounted) {
@@ -793,7 +835,7 @@
     if (historyAttempted && !pendingHistory) return;
     if (responseGenerating(mounted)) return;
     const currentTail = historyTail(mounted);
-    const openingTail = outgoingRoutes.size ? null : currentTail;
+    const openingTail = !outgoingRoutes.size && currentTail ? mounted.at(-1) : null;
     if (pendingHistory) {
       if (acceptHistory(pendingHistory, mounted)) return;
       // Reconsider a previously fetched result locally on scroll. Only a new
@@ -814,14 +856,20 @@
     let retryDelay = 1200;
     try {
       const middle = !openingTail;
-      const { records, tree } = await GPTNavHistory.read(id, {signal:request.signal, middle});
+      const { records, tree } = await GPTNavHistory.read(id, {signal:request.signal, middle, expectedTail:openingTail?.messageId});
       checkContext();
       if (request.signal.aborted) return;
       // The tab can change versions while a request is in flight. Read the
       // current DOM before publishing anything from either transcript.
       const current = displayedReplies(readMounted(), true);
       if (request.signal.aborted) return;
-      if (!nativeBranch && !responseGenerating(current)) {
+      if (nativeBranch || responseGenerating(current)) {
+        // A successful read during generation belongs to an unfinished branch.
+        // The first scan after generation must obtain a fresh snapshot.
+        historyAttempted = false;
+        historyRetried = false;
+        retry = false;
+      } else {
         const candidate = historyCandidate(records);
         candidate.tree = tree;
         if (acceptHistory(candidate, current, openingTail)) return;
@@ -885,6 +933,7 @@
     else updateCounts();
     applyTheme();
     void readHistoryOnOpen(observed);
+    if (pendingDocumentJump) queueMicrotask(resumeDocumentJump);
     return observed;
   }
   function scheduleScan(delay = 250) {
@@ -940,7 +989,7 @@
     const view = C.viewport(pin.scroller);
     if (following && C.historyLoading(pin.scroller, { olderOnly: true })) pin.loadingOlder = true;
     const grew = metrics.maximum > pin.maximum + 2;
-    if (following && grew && sameScroller && pinned.y > pin.y + 2) {
+    if (following && sameScroller && Math.abs(pinned.y - pin.y) > 2) {
       const correction = pinned.element.getBoundingClientRect().top - view.top - pin.offset;
       if (Math.abs(correction) > 2) move(pin.scroller, metrics.position + correction);
       pin.position = C.scrollPosition(pin.scroller);
@@ -959,6 +1008,19 @@
       return true;
     }
     return false;
+  }
+  function watchArrivalLayout(pin) {
+    // Images and streaming layout can resize earlier rows without a DOM mutation.
+    // Only rescan on a change in the target's document position during settlement.
+    requestAnimationFrame(function sample() {
+      if (jumpPin !== pin || Date.now() >= pin.until) return;
+      const row = pin.target.element;
+      if (row.isConnected && pin.scroller.isConnected) {
+        const y = row.getBoundingClientRect().top - C.viewport(pin.scroller).top + C.scrollPosition(pin.scroller);
+        if (Math.abs(y - pin.y) > 2) scan();
+      }
+      if (jumpPin === pin) requestAnimationFrame(sample);
+    });
   }
   function updateActive() {
     // Jumps align the target at 76px. Track just inside it so a preceding
@@ -1192,17 +1254,28 @@
     } finally { task.restoring = false; }
   }
   function startOperation(kind, scroller) {
+    pendingDocumentJump = null;
     const previous = operation?.session === session ? operation : null;
     const position = previous?.scroller === scroller ? previous.position : capturePosition(scroller);
     const arrival = jumpPin || previous?.arrival;
-    if (previous) previous.cancelled = true;
+    if (previous) {
+      previous.cancelled = true;
+      cancelMessageLink(previous);
+    }
     jumpPin = null;
     const task = { kind, scroller, position, arrival, cancelled: false, session, route, started: Date.now(), wheelCarry: Date.now() - lastWheelAt < 180, wheelTotal:0, wheelAt:0, wheelDirection:0 };
+    task.rollback = previous?.rollback;
     operation = task;
+    if (previous?.kind === 'jump' && previous.scroller === scroller) task.jumpMoved = previous.jumpMoved;
+    if (previous?.readingView && kind === 'jump' && previous.scroller === scroller) {
+      task.readingView = previous.readingView;
+      previous.readingView = null;
+    } else releaseReadingView(previous);
     updateCounts();
     return task;
   }
   function finishOperation(task) {
+    releaseReadingView(task);
     if (operation === task) { operation = null; render(); }
   }
   function operationTimeLeft(task) {
@@ -1415,6 +1488,21 @@
     const { scroller, element } = message;
     move(scroller, C.scrollPosition(scroller) + element.getBoundingClientRect().top - C.viewport(scroller).top - offset);
   }
+  function smoothJumpTo(scroller, top, task) {
+    const view = C.viewport(scroller), { position, maximum } = C.scrollMetrics(scroller);
+    const distance = Math.max(0, Math.min(top, maximum)) - position;
+    if (Math.abs(distance) < 4 || (!task.neighbor && Math.abs(distance) > 3 * view.height) || document.hidden ||
+        matchMedia('(prefers-reduced-motion: reduce)').matches) return null;
+    const start = performance.now(), duration = Math.min(task.neighbor ? 360 : 200, 90 + Math.abs(distance) / 12);
+    return (async () => {
+      while (!cancelled(task) && !document.hidden) {
+        const progress = (performance.now() - start) / duration;
+        if (progress >= 1) { move(scroller, top); break; }
+        move(scroller, position + distance * (1 - (1 - progress) ** 3));
+        await delay(16);
+      }
+    })();
+  }
   function atMessageOffset(message, offset) {
     if (!message) return false;
     const { scroller, element } = message;
@@ -1569,35 +1657,269 @@
     target.hidden = false;
     highlightTimer = setTimeout(() => { target.hidden = true; }, 2200);
   }
-  async function jump(id) {
+  function directMessageUrl(target, observed) {
+    if (!/^\/c\/[a-z\d_-]+$/iu.test(route) ||
+        !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu.test(target.messageId) ||
+        sharedWithOtherSelection?.has(target.id) || nativeBranch || responseGenerating(observed)) return null;
+    // Reopening the document would interrupt an in-progress edit or draft.
+    const composer = document.querySelector('#prompt-textarea');
+    const composerArea = composer?.closest('form, [data-type="unified-composer"], [data-testid="composer"]');
+    if ((composer?.value || composer?.textContent || '').trim() ||
+        Array.from(document.querySelectorAll('input[type="file"]')).some(input => input.files?.length) ||
+        composerArea?.querySelector('[data-file-id], [data-testid="attachment-preview"], button[data-testid="send-button"]:enabled:not([aria-disabled="true"])') ||
+        root.querySelector('article textarea, article [contenteditable="true"], article [contenteditable="plaintext-only"]')) return null;
+    const url = new URL(location.href);
+    url.searchParams.set('messageId', target.messageId);
+    url.hash = '';
+    return url;
+  }
+  function cancelMessageLink(task) {
+    if (task.loadingDocument) window.stop();
+    const link = task.pendingLink;
+    if (!link || link.entry !== window.navigation?.currentEntry?.key) return;
+    task.pendingLink = null;
+    const cancel = new CustomEvent('gptnav:cancel-message-link', {detail:link.id,bubbles:true,cancelable:true});
+    if (root.dispatchEvent(cancel) || link.origin === link.entry) return;
+    const traversal = navigation.traverseTo(link.origin);
+    // A manual Back/Forward can supersede this traversal. Let the user's new
+    // location win, and observe both promises if the navigation is aborted.
+    task.rollback = Promise.allSettled([traversal.committed, traversal.finished]);
+  }
+  window.navigation?.addEventListener('currententrychange', () => {
+    const task = operation;
+    if (!task?.pendingLink || navigation.currentEntry?.key === task.pendingLink.entry) return;
+    // The user traversed browser history. Even if they immediately go Forward
+    // to the same entry, the old jump no longer owns it.
+    task.pendingLink = null;
+    task.leftEntry = true;
+    task.cancelled = true;
+    setStatus('navigationChanged');
+  });
+  // Keep the reading position visible while virtual rows are recycled. A
+  // document-wide snapshot of just the scroller paints over unrelated controls.
+  async function holdReadingView(task) {
+    if (task.readingView) return task.readingView.ready;
+    const scroller = task.scroller;
+    if (!document.startViewTransition || document.hidden || !scroller.isConnected) return;
+    const scoped = typeof scroller.startViewTransition === 'function' &&
+      scroller !== document.scrollingElement && scroller !== document.body && !scroller.contains(host);
+    const scope = scoped ? scroller : document.documentElement;
+    const prefix = '[data-gptnav-reading-view]';
+    const sheet = new CSSStyleSheet();
+    let background = matchMedia('(prefers-color-scheme: dark)').matches ? '#212121' : '#fff';
+    for (let node = scroller; node; node = node.parentElement) {
+      const color = getComputedStyle(node).backgroundColor;
+      if (/^rgb\(/.test(color)) { background = color; break; }
+    }
+    sheet.replaceSync(`
+      ${prefix} { view-transition-name:root !important }
+      ${prefix}::view-transition, ${prefix}::view-transition-group(*), ${prefix}::view-transition-image-pair(*),
+      ${prefix}::view-transition-old(*) { pointer-events:none !important }
+      ${prefix}::view-transition-group(*) { animation:none !important }
+      ${prefix}::view-transition-image-pair(root) { background:${background} }
+      ${prefix}::view-transition-new(*) { display:none !important }
+      ${prefix}::view-transition-old(*) { opacity:1; mix-blend-mode:normal;
+        animation:gptnav-keep-reading 1s linear infinite !important }
+      @keyframes gptnav-keep-reading { from { opacity:1 } to { opacity:1 } }
+    `);
+    scope.setAttribute('data-gptnav-reading-view','');
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+    const transition = (scoped ? scroller : document).startViewTransition(() => {});
+    // A keyboard scroll can release the view before the browser captures it.
+    // Observe its lifecycle and end it only after the capture promise settles.
+    const ready = transition.ready.catch(() => {});
+    transition.updateCallbackDone.catch(() => {});
+    transition.finished.catch(() => {});
+    task.readingView = { scope, sheet, transition, ready };
+    await ready;
+  }
+  function releaseReadingView(task) {
+    if (!task?.readingView) return;
+    const {scope, sheet, transition, ready} = task.readingView;
+    task.readingView = null;
+    void ready.then(() => transition.skipTransition());
+    scope.removeAttribute('data-gptnav-reading-view');
+    document.adoptedStyleSheets = document.adoptedStyleSheets.filter(item => item !== sheet);
+  }
+  function takeDocumentJump() {
+    const state = history.state;
+    const handoff = state?.__gptNavJump;
+    if (!handoff || handoff.route !== route || typeof handoff.id !== 'string') return null;
+    const {__gptNavJump, ...rest} = state;
+    history.replaceState(handoff.empty && !Object.keys(rest).length ? null : rest, '');
+    return performance.getEntriesByType('navigation')[0]?.type === 'reload' ? handoff.id : null;
+  }
+  function resumeDocumentJump() {
+    if (!pendingDocumentJump) return;
+    const row = index.find(message => message.messageId === pendingDocumentJump);
+    if (row && (row.element?.isConnected || historyById?.has(row.messageId))) {
+      pendingDocumentJump = null;
+      void jump(row.id, false);
+    } else if (complete) {
+      pendingDocumentJump = null;
+      setStatus('missing');
+      if (!open) toast('missing');
+    }
+  }
+  async function openMessageDocument(url, task, historyMode) {
+    task.loadingDocument = true;
+    try {
+      // A cross-document navigate() can discard its Navigation API state.
+      // Mark this exact session-history entry and reload it at the message URL.
+      const oldState = history.state;
+      const state = {...oldState, __gptNavJump:{id:url.searchParams.get('messageId'),route,empty:oldState == null}};
+      if (historyMode === 'push') {
+        if (Number.isInteger(state.idx)) { state.idx++; state.key = crypto.randomUUID(); }
+        history.pushState(state, '', url.href);
+      } else history.replaceState(state, '', url.href);
+      const navigationResult = navigation.reload();
+      await Promise.all([navigationResult.committed, navigationResult.finished]);
+    } catch (error) {
+      if (!task.cancelled && error.name !== 'AbortError') throw error;
+    } finally { task.loadingDocument = false; }
+  }
+  async function followMessageLink(url, target, task) {
+    const origin = window.navigation?.currentEntry?.key;
+    const request = new CustomEvent('gptnav:follow-message-link', {detail:target.messageId,bubbles:true,cancelable:true});
+    if (root.dispatchEvent(request)) {
+      // A full-page push would discard Forward before the jump can be cancelled.
+      if (navigation.canGoForward) return undefined;
+      await openMessageDocument(url, task, 'push');
+      return null;
+    }
+    const entry = navigation.currentEntry.key;
+    task.pendingLink = {entry, origin, id:target.messageId};
+    const deadline = performance.now() + 4000;
+    do {
+      if (cancelled(task)) return null;
+      if (navigation.currentEntry?.key !== entry) {
+        setStatus('navigationChanged');
+        return null;
+      }
+      // A virtualizer can mount the target just outside the viewport. Hand
+      // the live row to jump() for alignment and exact-arrival verification.
+      // Re-read its identity because the page may have recycled a cached node.
+      if (findObserved(visible, target.id, target)) {
+        const current = findObserved(displayedReplies(readMounted()), target.id, target);
+        if (current) {
+          return current;
+        }
+      }
+      await delay(70);
+    } while (performance.now() < deadline);
+    // Recheck the destination, drafts and branch before replacing our own entry
+    // if the router didn't show the target.
+    const currentId = new URL(location.href).searchParams.get('messageId');
+    if (cancelled(task)) return null;
+    if ((!currentId || currentId === target.messageId) && navigation.currentEntry?.key === entry &&
+        directMessageUrl(target, visible)?.href === url.href) {
+      // With existing Forward history the native URL is only provisional.
+      // Locate the row in this document so Escape still preserves Forward
+      // until the exact destination has been confirmed.
+      if (entry === origin) return undefined;
+      await openMessageDocument(url, task, 'replace');
+    } else {
+      cancelMessageLink(task);
+      setStatus('navigationChanged');
+    }
+    return null;
+  }
+  async function revealNearbyMessage(target, task, observed) {
+    const scroller = task.scroller, view = C.viewport(scroller);
+    const rank = index.findIndex(message => message.id === target.id);
+    if (!target.historyIndexed || rank < 0) return;
+    // A neighboring turn may sit just outside ChatGPT's mounted window. Try
+    // its real on-page boundary once before asking the router to open the ID.
+    for (const step of [-1, 1, -2, 2]) {
+      const neighbor = index[rank + step];
+      if (!neighbor) continue;
+      const row = findObserved(observed, neighbor.id, neighbor);
+      if (row?.scroller !== scroller) continue;
+      const rect = (row.turnElement || row.element).getBoundingClientRect();
+      const edge = step < 0 ? rect.bottom - 76 : rect.top - Math.min(160, view.height / 2);
+      const top = C.scrollPosition(scroller) + edge - view.top;
+      const motion = task.neighbor && !task.readingView && smoothJumpTo(scroller, top, task);
+      if (motion) await motion;
+      else move(scroller, top);
+      if (cancelled(task)) return;
+      const state = await settleViewport(scroller, task, { maximum:320, target, accept:() => false });
+      return findObserved(state.messages, target.id, target);
+    }
+  }
+  async function jump(id, allowLink = true) {
     const originSession = session, originRoute = conversationRoute();
     const stored = index.find((message) => message.id === canonicalId(id)); if (!stored) return;
+    const neighbor = [markedPrompt?.previousElementSibling, markedPrompt?.nextElementSibling]
+      .some(button => button?.dataset.id === stored.id);
     const observed = scan();
     const target = canonicalTarget(stored);
     if (originSession !== session || originRoute !== route || !index.some((message) => message.id === target.id)) return;
     const scroller = mainScroller(), task = startOperation('jump', scroller);
     task.targetId = target.id;
+    task.neighbor = neighbor;
     const firstPrompt = index.find((message) => message.role === 'user')?.id;
     let success = false;
     try {
+      if (task.rollback) {
+        await task.rollback;
+        task.rollback = null;
+        if (cancelled(task)) return;
+      }
       let found = findObserved(observed, target.id, target);
+      const animate = found || neighbor;
       if (!found) {
         setStatus('locating');
-        if (target.historyIndexed) task.limit = 90000;
-        found = await seekLoaded(target, scroller, task);
+        // Give a quick Escape or a newer click priority before dispatching a
+        // native navigation. Mounted jumps still finish in the click handler.
+        await Promise.all([neighbor ? null : holdReadingView(task), delay(200)]);
+        if (cancelled(task)) return;
+        task.jumpMoved = true;
+        found = resolve(target.id, target) || await revealNearbyMessage(target, task, visible);
+        if (cancelled(task)) return;
+        if (!found && neighbor) {
+          // A genuinely missing turn needs the router or a wider search.
+          // Freeze only for that fallback, never over visible local scrolling.
+          await holdReadingView(task);
+          if (cancelled(task)) return;
+        }
+        const url = !found && allowLink && window.navigation?.currentEntry && directMessageUrl(target, visible);
+        // Replaying the address already in the bar gives the router no distinct
+        // location to return to on Escape. Locate that one message in-page.
+        if (url && new URL(location.href).searchParams.get('messageId') !== target.messageId) {
+          found = await followMessageLink(url, target, task);
+          if (found === null) { success = !task.cancelled; return; }
+        }
+        if (!found) {
+          if (target.historyIndexed) task.limit = 90000;
+          found = await seekLoaded(target, scroller, task);
+        }
       }
       if (cancelled(task)) return;
       let exact = null;
       if (found) {
-        moveToMessage(found, 76);
+        task.jumpMoved = true;
+        const top = C.scrollPosition(found.scroller) + found.element.getBoundingClientRect().top - C.viewport(found.scroller).top - 76;
+        const motion = animate && !task.readingView && smoothJumpTo(found.scroller, top, task);
+        if (motion) {
+          await motion;
+          if (cancelled(task)) return;
+          found = resolve(target.id, target) || await seekLoaded(target, scroller, task);
+          if (cancelled(task)) return;
+        }
+        if (found) moveToMessage(found, 76);
         const current = resolve(target.id, target);
-        exact = !target.historyIndexed && atMessageOffset(current, 76) ? current : current && await align(current, task);
+        exact = atMessageOffset(current, 76) ? current : current && await align(current, task);
       }
       if (found && !exact && !cancelled(task) && operationTimeLeft(task) > 0) {
         const reloaded = await seekLoaded(target, scroller, task);
         exact = reloaded && await align(reloaded, task);
       }
       if (exact && !cancelled(task)) {
+        if (task.pendingLink) {
+          const {id:linkedId} = task.pendingLink;
+          task.pendingLink = null;
+          root.dispatchEvent(new CustomEvent('gptnav:commit-message-link', {detail:linkedId,bubbles:true,cancelable:true}));
+        }
         success = true; activeId = exact.id;
         const metrics = C.scrollMetrics(exact.scroller), view = C.viewport(exact.scroller);
         const nearHead = exact.stable && (exact.id === canonicalId(firstPrompt) || metrics.position <= view.height);
@@ -1610,6 +1932,7 @@
           until:Math.max(now + (nearHead || loadingOlder ? 6500 : 650), inherited ? prior.until : 0),
           loadingOlder
         };
+        watchArrivalLayout(jumpPin);
         render(); highlight(exact);
         setStatus(exact.role === 'user' ? 'atPrompt' : 'atReply', { number:index.findIndex((message) => message.id === exact.id) + 1 });
         if (innerWidth < 700) setOpen(false);
@@ -1621,8 +1944,10 @@
       console.warn('[GPT-Navigator] Jump interrupted:', error.message);
     } finally {
       try {
-        if (!success && ownsOperation(task) && !task.userScrolled) {
-          const restored = await restorePosition(scroller, task.position, task);
+        if (!success && ownsOperation(task) && !task.userScrolled && !task.leftEntry) {
+          if (task.pendingLink) cancelMessageLink(task);
+          if (task.rollback) await task.rollback;
+          const restored = !task.jumpMoved || await restorePosition(scroller, task.position, task);
           if (ownsOperation(task)) {
             if (task.userScrolled) setStatus('navigationScrolled');
             else setStatus([[task.cancelled ? 'navigationCancelled' : 'missing'], [restored || task.restoreClamped ? 'returned' : 'approximate']]);
@@ -1709,7 +2034,10 @@
   });
   shadow.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
-      if (operation) operation.cancelled = true;
+      if (operation) {
+        operation.cancelled = true;
+        cancelMessageLink(operation);
+      }
       else if (railExpanded) collapseRail();
       else if (search.value) { search.value = ''; render(); }
       else setOpen(false);
@@ -1732,9 +2060,25 @@
     if (!operation || operation.userScrolled) return;
     operation.cancelled = true;
     operation.userScrolled = true;
+    releaseReadingView(operation);
+    cancelMessageLink(operation);
     setStatus(operation.kind === 'index' ? 'scanScrolled' : 'navigationScrolled');
   }
+  window.addEventListener('pagehide', () => {
+    if (operation?.kind !== 'jump') return;
+    operation.cancelled = true;
+    releaseReadingView(operation);
+    operation = null;
+  });
   document.addEventListener('keydown', (event) => {
+    if (event.isTrusted) pendingDocumentJump = null;
+    if (event.key === 'Escape' && operation?.kind === 'jump' && !event.isComposing &&
+        (event.composedPath().includes(host) || (!C.isEditable(event) && !event.target.closest?.('dialog,[role="dialog"]')))) {
+      operation.cancelled = true;
+      cancelMessageLink(operation);
+      event.preventDefault(); event.stopPropagation();
+      return;
+    }
     if (event.key === 'Escape' && nativeBranch?.kind === 'redo' && !nativeBranch.confirmed) nativeBranch = null;
     if (!event.repeat && ['Enter', ' '].includes(event.key) && nativeBranch?.kind === 'redo' && !nativeBranch.confirmed) observeNativeBranchAction(event);
     if (event.isComposing || C.isEditable(event)) return;
@@ -1755,6 +2099,7 @@
     if (!scrollTimer) scrollTimer = setTimeout(() => { scrollTimer = null; scan(); }, 120);
   }, true);
   document.addEventListener('wheel', (event) => {
+    if (event.isTrusted) pendingDocumentJump = null;
     const now = Date.now(), gap = now - lastWheelAt;
     if (event.ctrlKey || !event.deltaY || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
     lastWheelAt = now;
@@ -1772,6 +2117,7 @@
     yieldToScroll();
   }, { capture: true, passive: true });
   document.addEventListener('pointerdown', (event) => {
+    if (event.isTrusted) pendingDocumentJump = null;
     const scroller = operation?.scroller;
     if (scroller && event.button === 0 && event.pointerType !== 'touch' && !event.composedPath().includes(host)) {
       const page = scroller === document.scrollingElement;
@@ -1789,6 +2135,7 @@
   }, true);
   let touchOrigin = null;
   document.addEventListener('touchstart', (event) => {
+    if (event.isTrusted) pendingDocumentJump = null;
     const finger = event.touches[0];
     touchOrigin = event.touches.length === 1 && inputInScroller(event)
       ? { x:finger.clientX, y:finger.clientY, id:finger.identifier } : null;
@@ -1804,10 +2151,11 @@
   }, { capture:true, passive:true });
   for (const type of ['touchend','touchcancel']) document.addEventListener(type, () => { touchOrigin = null; }, { capture:true, passive:true });
   const observer = new MutationObserver((mutations) => {
-    if (mutations.every((mutation) => mutation.target === host || host.contains(mutation.target))) return;
+    if (mutations.every(mutation => mutation.target === host || host.contains(mutation.target) ||
+      (['aria-label','title'].includes(mutation.attributeName) && !mutation.target.matches('button')))) return;
     scheduleScan();
   });
-  observer.observe(document.documentElement, { subtree:true, childList:true, characterData:true, attributes:true, attributeFilter:['class','data-theme','data-turn-key','data-testid','data-message-id','data-chatgpt-search-message-ids','data-chatgpt-search-unit-key','data-message-author-role','hidden','aria-hidden','aria-busy'] });
+  observer.observe(document.documentElement, { subtree:true, childList:true, characterData:true, attributes:true, attributeFilter:['class','data-theme','data-turn-key','data-testid','data-message-id','data-chatgpt-search-message-ids','data-chatgpt-search-unit-key','data-message-author-role','hidden','aria-hidden','aria-busy','aria-label','title'] });
   const themeObserver = new MutationObserver(applyTheme);
   themeObserver.observe(document.documentElement, { attributes:true, attributeFilter:['class','style','data-theme'] });
   themeObserver.observe(document.body, { attributes:true, attributeFilter:['class','style','data-theme'] });
@@ -1815,7 +2163,22 @@
   window.addEventListener('resize', () => { $('.target').hidden = true; scheduleScan(); });
   window.addEventListener('languagechange', () => { if (language === 'auto') applyLanguage(); });
   window.addEventListener('focus', () => { if (open) refreshShortcut(); });
-  setInterval(() => { checkContext(); applyTheme(); }, 750);
+  setInterval(() => {
+    checkContext();
+    applyTheme();
+    // A version switch entirely below the viewport may leave all mounted
+    // elements intact. Recheck the committed selection without scrolling.
+    if (indexedViewportTail || pendingHistory) {
+      const tail = viewportTail();
+      if (indexedViewportTail && tail && indexedViewportTail !== tail) {
+        reset('branchChanged');
+        scheduleScan(0);
+      } else if (pendingHistory && tail && pendingHistory.checkedViewportTail !== tail) {
+        pendingHistory.checkedViewportTail = tail;
+        scheduleScan(0);
+      }
+    }
+  }, 750);
   try {
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (message.type === 'compass:toggle') {
@@ -1846,5 +2209,13 @@
       renderUpdateBadge();
     }).catch(() => {});
   } catch { /* Page still works if the extension has just been reloaded. */ }
+  if (pendingDocumentJump) {
+    setTimeout(() => {
+      if (!pendingDocumentJump) return;
+      pendingDocumentJump = null;
+      setStatus('missing');
+      if (!open) toast('missing');
+    }, 30000);
+  }
   scan(); applyTheme(); applyLanguage(); refreshShortcut();
 })();
