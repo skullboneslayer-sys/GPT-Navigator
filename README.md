@@ -27,8 +27,8 @@ Restore the long chat navigation menu that Open AI removed between August and Se
 
 ## Features
 
-- Thin navigation marks on the right edge, one per prompt.
-- Hover to show your prompts; click a prompt to jump to it.
+- Thin navigation marks along the left edge of the chat area, one per prompt.
+- Hover to expand the prompt list toward the conversation. Click a prompt to jump to it.
 - The current prompt stays highlighted while you read its reply.
 - Long prompt lists scroll, and the interface matches ChatGPT's theme.
 - An optional full menu provides search, message filters and full-chat indexing.

@@ -84,10 +84,10 @@
       .hint { font-size:10px; }
       .target { position:fixed; pointer-events:none; border:2px solid var(--accent); background:color-mix(in srgb,var(--accent) 5%,transparent); border-radius:8px; box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 15%,transparent); }
       .toast { pointer-events:none; position:fixed; bottom:26px; left:50%; transform:translateX(-50%); max-width:calc(100vw - 32px); border:1px solid var(--line); background:var(--bg); color:var(--text); border-radius:10px; padding:12px 16px; font-size:13px; box-shadow:var(--shadow); }
-      .rail { pointer-events:auto; position:fixed; right:16px; top:50%; transform:translateY(-50%); width:32px; max-width:calc(100vw - 32px); padding:0; border:1px solid transparent; border-radius:16px; overflow:hidden; }
+      .rail { --rail-inset:16px; pointer-events:auto; position:fixed; left:calc(var(--rail-edge, 0px) + var(--rail-inset)); top:50%; transform:translateY(-50%); width:32px; max-width:calc(100% - var(--rail-edge, 0px) - 2 * var(--rail-inset)); padding:0; border:1px solid transparent; border-radius:16px; overflow:hidden; }
       .rail-bars { width:100%; max-height:min(80vh,max(120px,calc(100vh - 200px))); overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; scrollbar-width:none; }
       .rail-bars::-webkit-scrollbar { display:none; width:0; height:0; }
-      .prompt-bar { display:flex; align-items:center; justify-content:flex-end; width:100%; height:13px; padding:0 5px; border:0; border-radius:0; background:transparent; text-align:left; }
+      .prompt-bar { display:flex; align-items:center; width:100%; height:13px; padding:0 5px; border:0; border-radius:0; background:transparent; text-align:left; }
       .rail-mark { display:block; flex:0 0 20px; width:20px; height:1px; background:#d1d1d1; }
       :host([data-theme="dark"]) .rail-mark { background:#626262; }
       .prompt-bar[aria-current="true"] .rail-mark { background:var(--text); opacity:1; }
@@ -99,12 +99,12 @@
       .rail[data-expanded="true"] .rail-bars::-webkit-scrollbar-thumb { min-height:24px; border-radius:999px; background:color-mix(in srgb,var(--text) 18%,transparent); }
       .rail[data-expanded="true"] .rail-bars::-webkit-scrollbar-thumb:hover { background:color-mix(in srgb,var(--text) 27%,transparent); }
       .rail[data-expanded="true"] .rail-bars::-webkit-scrollbar-button { display:none; width:0; height:0; }
-      .rail[data-expanded="true"] .prompt-bar { height:36px; padding:0 12px; justify-content:flex-start; border-radius:10px; }
+      .rail[data-expanded="true"] .prompt-bar { height:36px; padding:0 12px; border-radius:10px; }
       .rail[data-expanded="true"] .rail-label { display:block; width:100%; font-size:13px; line-height:20px; }
       .rail[data-expanded="true"] .rail-mark { display:none; }
       .rail[data-expanded="true"] .prompt-bar:hover { background:var(--hover); }
       .rail[data-expanded="true"] .prompt-bar[aria-current="true"] { background:var(--tint); }
-      @media(max-width:620px) { .panel { top:65px; right:12px; bottom:12px; width:min(354px,calc(100vw - 24px)); } .rail { right:12px; } }
+      @media(max-width:620px) { .panel { top:65px; right:12px; bottom:12px; width:min(354px,calc(100vw - 24px)); } .rail { --rail-inset:12px; } }
       @media(max-height:575px) { .panel { top:8px; bottom:8px; } .list { min-height:54px; } }
       @media(prefers-reduced-motion:no-preference) { .message,.filter { transition:background .12s; } .rail { transition:width .16s ease,background .12s; } }
     </style>
@@ -132,6 +132,8 @@
   let activeId = null, filter = 'all', theme = 'auto', route = conversationRoute();
   const outgoingRoutes = new Map();
   let root = C.conversationRoot(), scanTimer = null, scrollTimer = null, operation = null;
+  let railAnchor = null;
+  const railResizeObserver = new ResizeObserver(positionRail);
   let complete = false, open = false, signature = '', toastTimer = null, highlightTimer = null;
   let session = 0;
   let historyRequest = null, historyAttempted = false, historyRetried = false;
@@ -896,6 +898,7 @@
   function scan() {
     checkContext();
     if (!root?.isConnected) return [];
+    positionRail();
     const observed = displayedReplies(readMounted(), true);
     if (historyById) for (const message of observed) observeSearchText(message, historyById.get(message.messageId));
     const seen = new Map(observed.map((entry) => [entry.id, entry]));
@@ -1078,6 +1081,17 @@
       if (stop) stop.tabIndex = 0;
       tabbablePrompt = stop;
     }
+  }
+  function positionRail() {
+    // The conversation root can be inside the chat column. Use the column's
+    // edge so the rail follows the sidebar without sitting over its controls.
+    const anchor = root.closest('main') || root;
+    if (anchor !== railAnchor) {
+      railResizeObserver.disconnect();
+      railResizeObserver.observe(anchor);
+      railAnchor = anchor;
+    }
+    host.style.setProperty('--rail-edge', `${Math.max(0, anchor.getBoundingClientRect().left)}px`);
   }
   function revealRailPrompt(id) {
     const bars = $('.rail-bars'), bar = promptButtons.get(id);
